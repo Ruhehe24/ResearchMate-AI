@@ -1,6 +1,7 @@
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel
+from rag import index_pdf, search_chunks
 
 app = FastAPI(title="ResearchMate AI")
 
@@ -18,6 +19,11 @@ conversations: dict[str, list[dict]] = {}
 class ChatRequest(BaseModel):
     message: str
     session_id: str = "default"
+
+
+class AskPdfRequest(BaseModel):
+    question: str
+    top_k: int = 3
 
 
 @app.get("/")
@@ -68,3 +74,61 @@ async def chat(request: ChatRequest):
 def clear_chat(session_id: str):
     conversations.pop(session_id, None)
     return {"status": "cleared", "session_id": session_id}
+
+
+@app.post("/upload-pdf")
+async def upload_pdf(file: UploadFile = File(...)):
+    if not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Please upload a .pdf file.")
+
+    file_bytes = await file.read()
+    result = await index_pdf(file.filename, file_bytes)
+    return result
+
+
+@app.post("/ask-pdf")
+async def ask_pdf(request: AskPdfRequest):
+    matches = await search_chunks(request.question, top_k=request.top_k)
+    if not matches:
+        raise HTTPException(
+            status_code=400,
+            detail="No PDF chunks indexed yet. Upload a PDF first via /upload-pdf.",
+        )
+
+    context = "\n\n".join(
+        f"[Page {m['page']} | {m['filename']}]\n{m['text']}" for m in matches
+    )
+
+    grounded_prompt = (
+        "Answer the student's question using ONLY the PDF excerpts below. "
+        "Cite the page number in brackets like [Page 2]. "
+        "If the excerpts do not contain the answer, say you could not find it in the PDF.\n\n"
+        f"PDF EXCERPTS:\n{context}\n\n"
+        f"QUESTION: {request.question}"
+    )
+
+    payload = {
+        "model": MODEL_NAME,
+        "messages": [SYSTEM_PROMPT, {"role": "user", "content": grounded_prompt}],
+        "stream": False,
+    }
+
+    async with httpx.AsyncClient(timeout=120.0, trust_env=False) as client:
+        response = await client.post(OLLAMA_URL, json=payload)
+        response.raise_for_status()
+
+    answer = response.json()["message"]["content"]
+
+    return {
+        "answer": answer,
+        "model": MODEL_NAME,
+        "sources": [
+            {
+                "filename": m["filename"],
+                "page": m["page"],
+                "score": m["score"],
+                "preview": m["text"][:160] + "...",
+            }
+            for m in matches
+        ],
+    }
