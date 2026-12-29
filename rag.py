@@ -1,15 +1,21 @@
 import io
-import math
+import chromadb
 import httpx
 from pypdf import PdfReader
 
 OLLAMA_EMBED_URL = "http://127.0.0.1:11434/api/embeddings"
 EMBED_MODEL = "all-minilm"
 
-document_chunks: list[dict] = []
+# Persistent local vector database saved inside ./chroma_db
+chroma_client = chromadb.PersistentClient(path="./chroma_db")
+collection = chroma_client.get_or_create_collection(
+    name="researchmate_docs",
+    metadata={"hnsw:space": "cosine"},
+)
 
 
 def extract_pdf_pages(file_bytes: bytes) -> list[dict]:
+    """Read raw text from each page of a PDF."""
     reader = PdfReader(io.BytesIO(file_bytes))
     pages = []
     for index, page in enumerate(reader.pages):
@@ -22,6 +28,7 @@ def extract_pdf_pages(file_bytes: bytes) -> list[dict]:
 def chunk_pages(
     pages: list[dict], chunk_size: int = 500, overlap: int = 100
 ) -> list[dict]:
+    """Split each page into overlapping chunks."""
     chunks = []
     step = chunk_size - overlap
     for page_item in pages:
@@ -34,6 +41,7 @@ def chunk_pages(
 
 
 async def get_embedding(text: str) -> list[float]:
+    """Ask local Ollama to turn text into a numeric meaning vector."""
     payload = {"model": EMBED_MODEL, "prompt": text}
     async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
         response = await client.post(OLLAMA_EMBED_URL, json=payload)
@@ -41,56 +49,63 @@ async def get_embedding(text: str) -> list[float]:
         return response.json()["embedding"]
 
 
-def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
-    dot = sum(a * b for a, b in zip(vec_a, vec_b))
-    norm_a = math.sqrt(sum(a * a for a in vec_a))
-    norm_b = math.sqrt(sum(b * b for b in vec_b))
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-    return dot / (norm_a * norm_b)
-
-
 async def index_pdf(filename: str, file_bytes: bytes) -> dict:
+    """Extract, chunk, embed, and persist a PDF in ChromaDB."""
     pages = extract_pdf_pages(file_bytes)
     chunks = chunk_pages(pages)
 
-    stored = 0
-    for chunk in chunks:
+    ids = []
+    embeddings = []
+    documents = []
+    metadatas = []
+
+    for i, chunk in enumerate(chunks):
         embedding = await get_embedding(chunk["text"])
-        document_chunks.append(
-            {
-                "filename": filename,
-                "page": chunk["page"],
-                "text": chunk["text"],
-                "embedding": embedding,
-            }
+        ids.append(f"{filename}_p{chunk['page']}_c{i}")
+        embeddings.append(embedding)
+        documents.append(chunk["text"])
+        metadatas.append({"filename": filename, "page": chunk["page"]})
+
+    if ids:
+        collection.upsert(
+            ids=ids,
+            embeddings=embeddings,
+            documents=documents,
+            metadatas=metadatas,
         )
-        stored += 1
 
     return {
         "filename": filename,
         "pages_read": len(pages),
-        "chunks_indexed": stored,
-        "total_chunks_in_memory": len(document_chunks),
+        "chunks_indexed": len(ids),
+        "total_chunks_in_db": collection.count(),
     }
 
 
 async def search_chunks(question: str, top_k: int = 3) -> list[dict]:
-    if not document_chunks:
+    """Embed the question and query ChromaDB for the closest chunks."""
+    total = collection.count()
+    if total == 0:
         return []
 
     query_vec = await get_embedding(question)
-    scored = []
-    for item in document_chunks:
-        score = cosine_similarity(query_vec, item["embedding"])
-        scored.append(
+    results = collection.query(
+        query_embeddings=[query_vec],
+        n_results=min(top_k, total),
+    )
+
+    matches = []
+    for doc, meta, distance in zip(
+        results["documents"][0],
+        results["metadatas"][0],
+        results["distances"][0],
+    ):
+        matches.append(
             {
-                "filename": item["filename"],
-                "page": item["page"],
-                "text": item["text"],
-                "score": round(score, 4),
+                "filename": meta["filename"],
+                "page": meta["page"],
+                "text": doc,
+                "score": round(1 - distance, 4),
             }
         )
-
-    scored.sort(key=lambda x: x["score"], reverse=True)
-    return scored[:top_k]
+    return matches
