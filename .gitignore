@@ -1,0 +1,14 @@
+# Secrets & API keys
+.env
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local virtual environments
+venv/
+.venv/
+
+# OS / editor noise
+.DS_Store
+.vscode/
