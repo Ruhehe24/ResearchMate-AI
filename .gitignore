@@ -15,3 +15,7 @@ venv/
 
 # Local vector database
 chroma_db/
+
+# Frontend dependencies & build
+frontend/node_modules/
+frontend/dist/
